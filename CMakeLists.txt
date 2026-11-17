@@ -75,6 +75,7 @@ set(cf_c_sources
 	CFNumber.c
 	CFNumberFormatter.c
 	CFOldStylePList.c
+	CFPasteboard.c
 	CFPlatform.c
 	CFPlatformConverters.c
 	CFPlugIn.c
