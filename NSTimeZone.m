@@ -70,13 +70,13 @@ NSNotificationName const NSSystemTimeZoneDidChangeNotification = @"kCFTimeZoneSy
 
 - (id)copyWithZone:(NSZone *)zone
 {
-    NSRequestConcreteImplementation();
-    return nil;
+    // Time zones are immutable, so a copy is the same object.
+    return [self retain];
 }
 
 + (BOOL)supportsSecureCoding
 {
-    return NO;
+    return YES;
 }
 
 - (CFTypeID)_cfTypeID
@@ -115,21 +115,13 @@ NSNotificationName const NSSystemTimeZoneDidChangeNotification = @"kCFTimeZoneSy
 
 + (NSTimeZone *)localTimeZone
 {
+    // The local time zone is the system zone as first seen by the process and,
+    // unlike +systemTimeZone, does not follow later changes. It must not read
+    // TZ directly: the variable is normally unset.
     static NSTimeZone *localTZ = nil;
     static dispatch_once_t once = 0L;
     dispatch_once(&once, ^{
-        // TZ when it names a zone, otherwise the default zone, as Apple's localTimeZone follows it.
-        // A host without TZ and /etc/localtime (a container, an Android app) must not crash here.
-        const char *tz = getenv("TZ");
-        if (tz != NULL && tz[0] != '\0') {
-            CFStringRef zoneName = CFStringCreateWithCString(kCFAllocatorDefault, tz, kCFStringEncodingUTF8);
-            if (zoneName != NULL) {
-                localTZ = (NSTimeZone *)CFTimeZoneCreateWithName(NULL, zoneName, true);
-                CFRelease(zoneName);
-            }
-        }
-        if (localTZ == nil)
-            localTZ = (NSTimeZone *)CFTimeZoneCopyDefault();
+        localTZ = (NSTimeZone *)CFTimeZoneCopySystem();
     });
     return localTZ;
 }

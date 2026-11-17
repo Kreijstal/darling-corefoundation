@@ -206,13 +206,10 @@ static CFURLRef _preferencesDirectoryForUserHostSafetyLevel(CFStringRef userName
     //    if (hostName != kCFPreferencesCurrentHost && hostName != kCFPreferencesAnyHost) return NULL; // Arbitrary host access not permitted
     if (userName == kCFPreferencesAnyUser) {
         if (!home) home = CFURLCreateWithFileSystemPath(alloc, CFSTR("/Library/Preferences/"), kCFURLPOSIXPathStyle, true);
+        // The system-wide directory serves both host selectors: there is no
+        // per-host variant of the any-user domains.
         levels = 1;
-        if (hostName == kCFPreferencesCurrentHost) url = home;
-        else {
-            url = CFURLCreateWithFileSystemPathRelativeToBase(alloc, CFSTR("Network/"), kCFURLPOSIXPathStyle, true, home);
-            levels ++;
-            CFRelease(home);
-        }
+        url = home;
     } else {
         home = CFCopyHomeDirectoryURLForUser((userName == kCFPreferencesCurrentUser) ? NULL : userName);
         if (home) {
@@ -238,7 +235,10 @@ static CFURLRef  _preferencesDirectoryForUserHost(CFStringRef  userName, CFStrin
     return _preferencesDirectoryForUserHostSafetyLevel(userName, hostName, __CFSafeLaunchLevel);
 }
 
-static Boolean __CFPreferencesWritesXML = true;
+// Preference files are binary property lists, as on macOS. XML cannot
+// represent every value a domain can hold: it has no 32-bit reals and no
+// negative zero, so those would change on the next read.
+static Boolean __CFPreferencesWritesXML = false;
 
 Boolean __CFPreferencesShouldWriteXML(void) {
     return __CFPreferencesWritesXML;
@@ -526,6 +526,9 @@ CFPreferencesDomainRef _CFPreferencesStandardDomain(CFStringRef  domainName, CFS
     CFPreferencesDomainRef domain;
     CFStringRef  domainKey;
     Boolean shouldReleaseDomain = true;
+    // The any-user domains live in /Library/Preferences whichever host is
+    // named, so both selectors must reach the same cached domain.
+    if (userName == kCFPreferencesAnyUser) hostName = kCFPreferencesAnyHost;
      domainKey = _CFPreferencesStandardDomainCacheKey(domainName, userName, hostName);
     __CFLock(&domainCacheLock);
     if (!domainCache) {
@@ -602,6 +605,7 @@ CFArrayRef  _CFPreferencesCreateDomainList(CFStringRef  userName, CFStringRef  h
     SInt32 idx, cnt;
     CFStringRef  suffix;
     UInt32 suffixLen;
+    if (userName == kCFPreferencesAnyUser) hostName = kCFPreferencesAnyHost;
     CFURLRef prefDir = _preferencesDirectoryForUserHost(userName, hostName);
     
     if (!prefDir) {
@@ -674,14 +678,10 @@ CFArrayRef  _CFPreferencesCreateDomainList(CFStringRef  userName, CFStringRef  h
         }
         CFDictionaryRef d = _CFPreferencesDomainDeepCopyDictionary(domain);
         keyCount = d ? CFDictionaryGetCount(d) : 0;
-        if (keyCount) CFRelease(d);
-        if (keyCount == 0) {
-            // Domain was deleted
-            SInt32 firstIndexOfValue = CFArrayGetFirstIndexOfValue(marray, CFRangeMake(0, CFArrayGetCount(marray)), domainName);
-            if (0 <= firstIndexOfValue) {
-                CFArrayRemoveValueAtIndex(marray, firstIndexOfValue);
-            }
-        } else if (!CFArrayContainsValue(marray, CFRangeMake(0, CFArrayGetCount(marray)), domainName)) {
+        if (d) CFRelease(d);
+        // A domain without keys stays listed while its file exists: emptying
+        // a domain keeps the file. Only add domains not yet written to disk.
+        if (keyCount != 0 && !CFArrayContainsValue(marray, CFRangeMake(0, CFArrayGetCount(marray)), domainName)) {
             CFArrayAppendValue(marray, domainName);
         }
         CFRelease(domainName);

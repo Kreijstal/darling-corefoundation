@@ -2339,22 +2339,6 @@ static void __CFRunLoopTimeout(void *arg) {
     // The interval is DISPATCH_TIME_FOREVER, so this won't fire again
 }
 
-/* The only thing that ends a finite runMode:beforeDate: activation is its
- * deadline. Waiting with TIMEOUT_INFINITY and depending on the per-activation
- * dispatch timer to post the wakeup deadlocks whenever that timer is not
- * serviced, so derive the wait from the deadline instead. termTSR is a
- * mach_absolute_time() deadline and mach_msg_timeout_t is a uint32_t of
- * milliseconds, so deadlines beyond that range keep the unbounded wait. */
-static mach_msg_timeout_t __CFRunLoopWaitTimeout(uint64_t termTSR, Boolean poll) {
-    if (poll) return 0;
-    uint64_t nowTSR = mach_absolute_time();
-    if (termTSR <= nowTSR) return 0;	// deadline already passed, do not block
-    CFTimeInterval remaining = __CFTSRToTimeInterval(termTSR - nowTSR);
-    if (remaining >= (CFTimeInterval)UINT32_MAX / 1000.0) return TIMEOUT_INFINITY;
-    mach_msg_timeout_t timeout = (mach_msg_timeout_t)(remaining * 1000.0);
-    return timeout == 0 ? 1 : timeout;	// 0 would mean "do not block at all"
-}
-
 /* rl, rlm are locked on entrance and exit */
 static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInterval seconds, Boolean stopAfterHandle, CFRunLoopModeRef previousMode) {
     uint64_t startTSR = mach_absolute_time();
@@ -2468,7 +2452,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
             }
             msg = (mach_msg_header_t *)msg_buffer;
             
-            __CFRunLoopServiceMachPort(waitSet, &msg, sizeof(msg_buffer), &livePort, __CFRunLoopWaitTimeout(timeout_context->termTSR, poll), &voucherState, &voucherCopy);
+            __CFRunLoopServiceMachPort(waitSet, &msg, sizeof(msg_buffer), &livePort, poll ? 0 : TIMEOUT_INFINITY, &voucherState, &voucherCopy);
             
             if (modeQueuePort != MACH_PORT_NULL && livePort == modeQueuePort) {
                 // Drain the internal queue. If one of the callout blocks sets the timerFired flag, break out and service the timer.
@@ -2492,7 +2476,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
             memset(msg_buffer, 0, sizeof(msg_buffer));
         }
         msg = (mach_msg_header_t *)msg_buffer;
-        __CFRunLoopServiceMachPort(waitSet, &msg, sizeof(msg_buffer), &livePort, __CFRunLoopWaitTimeout(timeout_context->termTSR, poll), &voucherState, &voucherCopy);
+        __CFRunLoopServiceMachPort(waitSet, &msg, sizeof(msg_buffer), &livePort, poll ? 0 : TIMEOUT_INFINITY, &voucherState, &voucherCopy);
 #endif
         
         
@@ -2745,8 +2729,23 @@ void CFRunLoopWakeUp(CFRunLoopRef rl) {
     /* We unconditionally try to send the message, since we don't want
      * to lose a wakeup, but the send may fail if there is already a
      * wakeup pending, since the queue length is 1. */
+#ifdef DARLING
+    /* The send can block on IPC, and holding the run loop lock across
+     * it stalls every other thread that uses this run loop, including
+     * the run loop's own thread. Only the ignoring-wakeups check above
+     * needs the lock. The wake-up port stays the same for as long as
+     * the caller holds its reference to the run loop, so it is safe to
+     * send after unlocking; the worst case is one spurious wake-up,
+     * which CFRunLoop allows. */
+    __CFPort wakeUpPort = rl->_wakeUpPort;
+    __CFRunLoopUnlock(rl);
+    ret = __CFSendTrivialMachMessage(wakeUpPort, 0, MACH_SEND_TIMEOUT, 0);
+    if (ret != MACH_MSG_SUCCESS && ret != MACH_SEND_TIMED_OUT) CRASH("*** Unable to send message to wake up port. (%d) ***", ret);
+    return;
+#else
     ret = __CFSendTrivialMachMessage(rl->_wakeUpPort, 0, MACH_SEND_TIMEOUT, 0);
     if (ret != MACH_MSG_SUCCESS && ret != MACH_SEND_TIMED_OUT) CRASH("*** Unable to send message to wake up port. (%d) ***", ret);
+#endif
 #elif DEPLOYMENT_TARGET_WINDOWS
     SetEvent(rl->_wakeUpPort);
 #endif
@@ -2843,24 +2842,8 @@ void CFRunLoopPerformBlock(CFRunLoopRef rl, CFTypeRef mode, void (^block)(void))
     __CFRunLoopUnlock(rl);
 }
 
-#ifdef DARLING
-/* A NULL run loop source reaches the run loop when the caller's source could not be created, typically because
- * IORegisterForSystemPower failed (no IOPMrootDomain is published) and the caller passed
- * IONotificationPortGetRunLoopSource(NULL). Ignoring it keeps the caller alive, but the notifications it asked
- * for will never arrive, so say so once per entry point instead of dropping them silently. */
-static void __CFRunLoopNoteNullSource(const char *function, int32_t *warned) {
-    if (__sync_bool_compare_and_swap(warned, 0, 1)) {
-        CFLog(kCFLogLevelWarning, CFSTR("*** %s: ignoring a NULL run loop source; the callbacks it was meant to deliver will not arrive (logged once)"), function);
-    }
-}
-#endif
-
 Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {
     CHECK_FOR_FORK();
-#ifdef DARLING
-    /* See CFRunLoopAddSource: NULL sources are never contained. */
-    if (NULL == rls) return false;
-#endif
     CFRunLoopModeRef rlm;
     Boolean hasValue = false;
     __CFRunLoopLock(rl);
@@ -2882,16 +2865,6 @@ Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStrin
 void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {	/* DOES CALLOUT */
     CHECK_FOR_FORK();
     if (__CFRunLoopIsDeallocating(rl)) return;
-#ifdef DARLING
-    /* Notification-port lookups can yield a NULL source where Apple always
-     * returns a port: iokitd does not publish IOPMrootDomain, so
-     * IORegisterForSystemPower fails. Ignore it instead of crashing, but log it once. */
-    if (NULL == rls) {
-        static int32_t warned;
-        __CFRunLoopNoteNullSource("CFRunLoopAddSource", &warned);
-        return;
-    }
-#endif
     if (!__CFIsValid(rls)) return;
     Boolean doVer0Callout = false;
     __CFRunLoopLock(rl);
@@ -2953,14 +2926,6 @@ void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef mod
 
 void CFRunLoopRemoveSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {	/* DOES CALLOUT */
     CHECK_FOR_FORK();
-#ifdef DARLING
-    /* See CFRunLoopAddSource: ignore NULL sources, log once. */
-    if (NULL == rls) {
-        static int32_t warned;
-        __CFRunLoopNoteNullSource("CFRunLoopRemoveSource", &warned);
-        return;
-    }
-#endif
     Boolean doVer0Callout = false, doRLSRelease = false;
     __CFRunLoopLock(rl);
     if (modeName == kCFRunLoopCommonModes) {

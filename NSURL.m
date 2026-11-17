@@ -18,6 +18,7 @@
 #import <objc/runtime.h>
 #include <sys/statvfs.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <dlfcn.h>
 #include <limits.h>
 
@@ -146,8 +147,62 @@ NSString *const NSURLVolumeAvailableCapacityForImportantUsageKey = @"NSURLVolume
 NSString *const NSURLVolumeAvailableCapacityForOpportunisticUsageKey = @"NSURLVolumeAvailableCapacityForOpportunisticUsageKey";
 NSString *const NSURLVolumeIsEncryptedKey = @"NSURLVolumeIsEncryptedKey";
 NSString *const NSURLVolumeIsRootFileSystemKey = @"NSURLVolumeIsRootFileSystemKey";
+NSString *const NSURLIsPurgeableKey = @"NSURLIsPurgeableKey";
+NSString *const NSURLIsSparseKey = @"NSURLIsSparseKey";
+NSString *const NSURLMayHaveExtendedAttributesKey = @"NSURLMayHaveExtendedAttributesKey";
+NSString *const NSURLMayShareFileContentKey = @"NSURLMayShareFileContentKey";
+NSString *const NSURLDirectoryEntryCountKey = @"NSURLDirectoryEntryCountKey";
+NSString *const NSURLFileIdentifierKey = @"NSURLFileIdentifierKey";
+NSString *const NSURLFileContentIdentifierKey = @"NSURLFileContentIdentifierKey";
+NSString *const NSURLFileProtectionKey = @"NSURLFileProtectionKey";
+NSString *const NSURLThumbnailDictionaryKey = @"NSURLThumbnailDictionaryKey";
+NSString *const NSURLThumbnailKey = @"NSURLThumbnailKey";
+NSString *const NSURLVolumeTypeNameKey = @"NSURLVolumeTypeNameKey";
+NSString *const NSURLVolumeSubtypeKey = @"NSURLVolumeSubtypeKey";
+NSString *const NSURLVolumeMountFromLocationKey = @"NSURLVolumeMountFromLocationKey";
+NSString *const NSURLUbiquitousItemIsExcludedFromSyncKey = @"NSURLUbiquitousItemIsExcludedFromSyncKey";
+NSString *const NSURLUbiquitousItemIsSyncPausedKey = @"NSURLUbiquitousItemIsSyncPausedKey";
+NSString *const NSURLUbiquitousItemSupportedSyncControlsKey = @"NSURLUbiquitousItemSupportedSyncControlsKey";
 
 NSURLUbiquitousItemDownloadingStatus const NSURLUbiquitousItemDownloadingStatusNotDownloaded = @"NSURLUbiquitousItemDownloadingStatusNotDownloaded";
+NSURLUbiquitousItemDownloadingStatus const NSURLUbiquitousItemDownloadingStatusDownloaded = @"NSURLUbiquitousItemDownloadingStatusDownloaded";
+NSURLUbiquitousItemDownloadingStatus const NSURLUbiquitousItemDownloadingStatusCurrent = @"NSURLUbiquitousItemDownloadingStatusCurrent";
+NSURLUbiquitousSharedItemRole const NSURLUbiquitousSharedItemRoleOwner = @"NSURLUbiquitousSharedItemRoleOwner";
+NSURLUbiquitousSharedItemRole const NSURLUbiquitousSharedItemRoleParticipant = @"NSURLUbiquitousSharedItemRoleParticipant";
+NSURLUbiquitousSharedItemPermissions const NSURLUbiquitousSharedItemPermissionsReadOnly = @"NSURLUbiquitousSharedItemPermissionsReadOnly";
+NSURLUbiquitousSharedItemPermissions const NSURLUbiquitousSharedItemPermissionsReadWrite = @"NSURLUbiquitousSharedItemPermissionsReadWrite";
+
+// Reports why an item cannot be reached the way the file reading errors of the Cocoa domain do:
+// no such file, no permission, and any other failure as an unknown read error.
+static void cocoaReadError(CFErrorRef *error, int posixCode)
+{
+    if (error == NULL)
+    {
+        return;
+    }
+
+    CFIndex code = 256; // NSFileReadUnknownError
+    if (posixCode == ENOENT || posixCode == ENOTDIR)
+    {
+        code = 260; // NSFileReadNoSuchFileError
+    }
+    else if (posixCode == EACCES || posixCode == EPERM)
+    {
+        code = 257; // NSFileReadNoPermissionError
+    }
+
+    CFErrorRef underlying = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, posixCode, NULL);
+    const CFStringRef keys[1] = { kCFErrorUnderlyingErrorKey };
+    CFTypeRef values[1] = { underlying };
+    *error = CFErrorCreateWithUserInfoKeysAndValues(kCFAllocatorDefault, kCFErrorDomainCocoa, code, (const void *const *)keys, (const void *const *)values, 1);
+    CFRelease(underlying);
+}
+
+// A failed read of an item's resource values is reported as the Cocoa file-reading error
+// (NSFileReadNoSuchFileError for a missing item) with the POSIX error underneath.
+static void resourceReadError(CFErrorRef *error) {
+    cocoaReadError(error, errno);
+}
 
 // kCFErrorUnderlyingErrorKey values must be CFErrors: CFError's description reads them as such.
 static void posixError(CFErrorRef *error) {
@@ -195,57 +250,39 @@ static Boolean CFURLStat(CFURLRef url, struct stat *info) {
     return false;
 }
 
-// UniformTypeIdentifiers links Foundation, so CoreFoundation loads it at runtime to reach its UTType class.
-@protocol CFURLUTType <NSObject>
-+ (id)typeWithFilenameExtension:(NSString *)filenameExtension conformingToType:(id)supertype;
-- (BOOL)isDeclared;
-- (NSString *)identifier;
-@end
-
-static Class<CFURLUTType> UTTypeClass;
-static id UTTypeItemObject, UTTypeDataObject, UTTypeDirectoryObject, UTTypeFolderObject, UTTypeSymbolicLinkObject, UTTypeUnixExecutableObject;
+// The uniform type identifier comes from LaunchServices (as on macOS), which CoreFoundation loads at
+// run time. NSURLContentTypeKey needs a UTType object, which belongs to UniformTypeIdentifiers, a
+// framework above Foundation; CoreFoundation does not reach up to it and leaves that key unhandled.
+static void *UTLaunchServicesHandle;
 static CFErrorRef UTLoadError;
+static CFStringRef (*UTCreatePreferredIdentifierForTag)(CFStringRef, CFStringRef, CFStringRef);
+static Boolean (*UTConformsTo)(CFStringRef, CFStringRef);
+static CFStringRef *UTTagClassFilenameExtension;
 
-static void CFURLLoadUniformTypeIdentifiers(void *context)
+static void CFURLLoadLaunchServices(void *context)
 {
-    void *handle = dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY | RTLD_LOCAL);
-    if (handle == NULL)
+    UTLaunchServicesHandle = dlopen("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices", RTLD_LAZY | RTLD_LOCAL);
+    if (UTLaunchServicesHandle == NULL)
     {
         dlError(&UTLoadError);
         return;
     }
-
-    const struct { const char *symbol; id *object; } constants[] = {
-        { "UTTypeItem", &UTTypeItemObject },
-        { "UTTypeData", &UTTypeDataObject },
-        { "UTTypeDirectory", &UTTypeDirectoryObject },
-        { "UTTypeFolder", &UTTypeFolderObject },
-        { "UTTypeSymbolicLink", &UTTypeSymbolicLinkObject },
-        { "UTTypeUnixExecutable", &UTTypeUnixExecutableObject },
-    };
-    for (size_t i = 0; i < sizeof(constants) / sizeof(constants[0]); i++)
-    {
-        id *constant = dlsym(handle, constants[i].symbol);
-        if (constant == NULL)
-        {
-            dlError(&UTLoadError);
-            return;
-        }
-        *constants[i].object = *constant;
-    }
-    UTTypeClass = dlsym(handle, "OBJC_CLASS_$_UTType");
-    if (UTTypeClass == nil)
+    UTCreatePreferredIdentifierForTag = dlsym(UTLaunchServicesHandle, "UTTypeCreatePreferredIdentifierForTag");
+    UTConformsTo = dlsym(UTLaunchServicesHandle, "UTTypeConformsTo");
+    UTTagClassFilenameExtension = dlsym(UTLaunchServicesHandle, "kUTTagClassFilenameExtension");
+    if (UTCreatePreferredIdentifierForTag == NULL || UTConformsTo == NULL || UTTagClassFilenameExtension == NULL)
         dlError(&UTLoadError);
 }
 
-// A directory keeps its extension's type only when that type is declared (an .app bundle); otherwise it is a folder.
-static CFTypeRef CFURLCreateContentType(CFURLRef url, CFErrorRef *error)
+// Links, folders, directory types that are declared (.app) and files; a path with no extension
+// is public.data (public.unix-executable when executable).
+static CFStringRef CFURLCreateTypeIdentifier(CFURLRef url, CFErrorRef *error)
 {
     static dispatch_once_t once;
-    dispatch_once_f(&once, NULL, CFURLLoadUniformTypeIdentifiers);
-    if (UTTypeClass == nil)
+    dispatch_once_f(&once, NULL, CFURLLoadLaunchServices);
+    if (UTCreatePreferredIdentifierForTag == NULL || UTConformsTo == NULL || UTTagClassFilenameExtension == NULL)
     {
-        if (error != NULL)
+        if (error != NULL && UTLoadError != NULL)
             *error = (CFErrorRef)CFRetain(UTLoadError);
         return NULL;
     }
@@ -253,38 +290,146 @@ static CFTypeRef CFURLCreateContentType(CFURLRef url, CFErrorRef *error)
     struct stat info;
     if (!CFURLStat(url, &info))
     {
-        posixError(error);
+        resourceReadError(error);
         return NULL;
     }
 
-    CFTypeRef value = NULL;
-    @autoreleasepool {
-        NSString *extension = [(NSString *)CFURLCopyPathExtension(url) autorelease];
-        BOOL hasExtension = [extension length] > 0;
-        id type = UTTypeItemObject;
+    if (S_ISLNK(info.st_mode))
+        return CFRetain(CFSTR("public.symlink"));
 
-        if (S_ISLNK(info.st_mode))
+    CFStringRef extension = CFURLCopyPathExtension(url);
+    Boolean hasExtension = extension != NULL && CFStringGetLength(extension) > 0;
+    CFStringRef result = NULL;
+
+    if (S_ISDIR(info.st_mode))
+    {
+        if (hasExtension)
         {
-            type = UTTypeSymbolicLinkObject;
+            CFStringRef candidate = UTCreatePreferredIdentifierForTag(*UTTagClassFilenameExtension, extension, CFSTR("public.directory"));
+            // An extension that no type declares comes back as a dynamic identifier: a plain folder.
+            if (candidate != NULL && !CFStringHasPrefix(candidate, CFSTR("dyn.")) && UTConformsTo(candidate, CFSTR("public.directory")))
+                result = candidate;
+            else if (candidate != NULL)
+                CFRelease(candidate);
         }
-        else if (S_ISDIR(info.st_mode))
-        {
-            id bundleType = hasExtension ? [UTTypeClass typeWithFilenameExtension: extension conformingToType: UTTypeDirectoryObject] : nil;
-            type = [bundleType isDeclared] ? bundleType : UTTypeFolderObject;
-        }
-        else if (S_ISREG(info.st_mode))
-        {
-            if (hasExtension)
-                type = [UTTypeClass typeWithFilenameExtension: extension conformingToType: UTTypeDataObject];
-            else
-                type = (info.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) ? UTTypeUnixExecutableObject : UTTypeDataObject;
-        }
-        if (type != nil)
-            value = CFRetain(type);
-        else if (error != NULL)
-            *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, EINVAL, NULL);
+        if (result == NULL)
+            result = CFRetain(CFSTR("public.folder"));
     }
-    return value;
+    else if (hasExtension)
+    {
+        result = UTCreatePreferredIdentifierForTag(*UTTagClassFilenameExtension, extension, CFSTR("public.data"));
+    }
+    else
+    {
+        result = CFRetain((info.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) ? CFSTR("public.unix-executable") : CFSTR("public.data"));
+    }
+
+    if (extension != NULL)
+        CFRelease(extension); // CFURLCopyPathExtension returns NULL for paths without an extension
+    return result;
+}
+
+// NSURLContentTypeKey: the UTType object for the item's uniform type identifier. UTType belongs to
+// UniformTypeIdentifiers, a framework above Foundation, so it is reached through the Objective-C
+// runtime once an identifier exists; a process without the framework reads the key as nil.
+static CFTypeRef CFURLCreateContentType(CFURLRef url, CFErrorRef *error)
+{
+    CFStringRef identifier = CFURLCreateTypeIdentifier(url, error);
+    if (identifier == NULL)
+        return NULL;
+
+    static dispatch_once_t once;
+    static Class typeClass;
+    dispatch_once(&once, ^{
+        typeClass = objc_getClass("UTType");
+        if (typeClass == Nil)
+        {
+            dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY | RTLD_LOCAL);
+            typeClass = objc_getClass("UTType");
+        }
+    });
+
+    CFTypeRef result = NULL;
+    if (typeClass != Nil)
+    {
+        id type = [typeClass typeWithIdentifier:(NSString *)identifier];
+        if (type != nil)
+            result = CFRetain(type);
+    }
+    CFRelease(identifier);
+    return result;
+}
+
+// The Finder flags live in bytes 8 and 9 (big endian) of the 32-byte "com.apple.FinderInfo"
+// extended attribute; kExtensionIsHidden is the 0x0010 bit of that word.
+enum {
+    kFinderInfoSize = 32,
+    kFinderFlagsOffset = 8,
+    kFinderExtensionIsHidden = 0x0010,
+};
+
+// Reads the FinderInfo of the item itself (a symbolic link is not followed). Returns false
+// with errno set when the item cannot be accessed; an item without FinderInfo, or on a file
+// system that cannot hold extended attributes, reads as all zeros.
+static Boolean CFURLReadFinderInfo(CFURLRef url, UInt8 *info)
+{
+    UInt8 path[PATH_MAX] = { 0 };
+
+    memset(info, 0, kFinderInfoSize);
+    if (!CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX))
+    {
+        errno = EINVAL;
+        return false;
+    }
+
+    ssize_t length = getxattr((const char *)path, XATTR_FINDERINFO_NAME, info, kFinderInfoSize, 0, XATTR_NOFOLLOW);
+    if (length < 0)
+    {
+        if (errno == ENOATTR || errno == ENOTSUP || errno == EPERM)
+        {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+static Boolean CFURLCopyExtensionIsHidden(CFURLRef url, Boolean *hidden)
+{
+    UInt8 info[kFinderInfoSize];
+
+    if (!CFURLReadFinderInfo(url, info))
+    {
+        return false;
+    }
+    *hidden = (((info[kFinderFlagsOffset] << 8) | info[kFinderFlagsOffset + 1]) & kFinderExtensionIsHidden) != 0;
+    return true;
+}
+
+// Sets or clears the extension-hidden flag, leaving the rest of the FinderInfo as it is.
+static Boolean CFURLSetExtensionIsHidden(CFURLRef url, Boolean hidden)
+{
+    UInt8 info[kFinderInfoSize];
+    UInt8 path[PATH_MAX] = { 0 };
+
+    if (!CFURLReadFinderInfo(url, info))
+    {
+        return false;
+    }
+
+    UInt16 flags = (info[kFinderFlagsOffset] << 8) | info[kFinderFlagsOffset + 1];
+    UInt16 updated = hidden ? (flags | kFinderExtensionIsHidden) : (flags & ~kFinderExtensionIsHidden);
+    if (updated == flags && (hidden == false))
+    {
+        // Nothing to clear, and no attribute needs to be created for that.
+        return true;
+    }
+
+    info[kFinderFlagsOffset] = updated >> 8;
+    info[kFinderFlagsOffset + 1] = updated & 0xFF;
+
+    CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX);
+    return setxattr((const char *)path, XATTR_FINDERINFO_NAME, info, kFinderInfoSize, 0, XATTR_NOFOLLOW) == 0;
 }
 
 static pthread_mutex_t resInfoLock = PTHREAD_MUTEX_INITIALIZER;
@@ -322,7 +467,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsDirectoryKey))
@@ -334,7 +479,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsSymbolicLinkKey))
@@ -346,7 +491,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsVolumeKey))
@@ -355,21 +500,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
     }
     else if (CFEqual(key, kCFURLIsPackageKey))
     {
-        CFStringRef ext = CFURLCopyPathExtension(url);
-        Boolean isPkg = false;
-        if (ext != NULL)
-        {
-            if (CFStringCompare(ext, CFSTR("app"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
-                CFStringCompare(ext, CFSTR("framework"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
-                CFStringCompare(ext, CFSTR("bundle"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
-                CFStringCompare(ext, CFSTR("plugin"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
-                CFStringCompare(ext, CFSTR("pkg"), kCFCompareCaseInsensitive) == kCFCompareEqualTo)
-            {
-                isPkg = true;
-            }
-            CFRelease(ext);
-        }
-        value = isPkg ? (CFTypeRef)kCFBooleanTrue : (CFTypeRef)kCFBooleanFalse;
+        // is this doable?
     }
     else if (CFEqual(key, kCFURLIsSystemImmutableKey))
     {
@@ -380,7 +511,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsUserImmutableKey))
@@ -392,7 +523,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsHiddenKey))
@@ -410,7 +541,18 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
     }
     else if (CFEqual(key, kCFURLHasHiddenExtensionKey))
     {
-        value = kCFBooleanFalse;
+        // Key for whether the Finder hides the file name extension, returned as a CFBoolean
+        // object from the extension-hidden bit of the item's FinderInfo.
+        Boolean hidden = false;
+
+        if (CFURLCopyExtensionIsHidden(url, &hidden))
+        {
+            value = hidden ? kCFBooleanTrue : kCFBooleanFalse;
+        }
+        else
+        {
+            resourceReadError(error);
+        }
     }
     else if (CFEqual(key, kCFURLCreationDateKey))
     {
@@ -421,7 +563,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLContentAccessDateKey))
@@ -432,7 +574,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLContentModificationDateKey))
@@ -443,7 +585,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLAttributeModificationDateKey))
@@ -454,7 +596,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLLinkCountKey))
@@ -466,7 +608,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLParentDirectoryURLKey))
@@ -476,28 +618,14 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
     }
     else if (CFEqual(key, kCFURLVolumeURLKey))
     {
-        // Key for the volume of the resource, returned as an NSURL/CFURL object
-        value = CFURLCreateWithFileSystemPath(kCFAllocatorDefault, CFSTR("/"), kCFURLPOSIXPathStyle, true);
-    }
-    else if (CFEqual(key, kCFURLVolumeLocalizedFormatDescriptionKey))
-    {
-        value = CFRetain(CFSTR("Mac OS Extended"));
-    }
-    else if (CFEqual(key, kCFURLVolumeNameKey))
-    {
-        value = CFRetain(CFSTR("Macintosh HD"));
+        // is this doable?
     }
     else if (CFEqual(key, kCFURLTypeIdentifierKey))
     {
         // Key for the resource’s uniform type identifier (UTI), returned as a CFString object.
-        CFTypeRef type = CFURLCreateContentType(url, error);
-        if (type != NULL)
-        {
-            value = CFRetain([(id<CFURLUTType>)type identifier]);
-            CFRelease(type);
-        }
+        value = CFURLCreateTypeIdentifier(url, error);
     }
-    else if (CFEqual(key, (CFStringRef)NSURLContentTypeKey))
+    else if (CFEqual(key, CFSTR("NSURLContentTypeKey")))
     {
         value = CFURLCreateContentType(url, error);
     }
@@ -547,7 +675,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLTotalFileSizeKey))
@@ -590,7 +718,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsReadableKey))
@@ -602,7 +730,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsWritableKey))
@@ -614,7 +742,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsExecutableKey))
@@ -626,7 +754,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLFileSecurityKey))
@@ -642,7 +770,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
         }
         else
         {
-            posixError(error);
+            resourceReadError(error);
         }
     }
     else if (CFEqual(key, kCFURLIsExcludedFromBackupKey))
@@ -689,6 +817,10 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
              CFEqual(key, kCFURLVolumeSupportsFileProtectionKey) ||
              CFEqual(key, kCFURLVolumeSupportsCompressionKey))
     {
+        // These capabilities are not probed per file system yet: every volume is
+        // reported as lacking them. That is the conservative answer (callers fall
+        // back to the generic code path) and has not been checked against macOS
+        // for any particular file system.
         value = kCFBooleanFalse;
     }
     else if (CFEqual(key, kCFURLVolumeTotalCapacityKey))
@@ -801,6 +933,81 @@ static inline void CFURLResourceInfoRelease(CFMutableDictionaryRef info)
     pthread_mutex_unlock(&resInfoLock);
 }
 
+// Temporary resource values belong to the URL object and are consulted only for keys that the
+// system does not provide, so they never shadow a computed value. They live in a nested
+// dictionary of the resource cache so that clearing the cache clears them too.
+static const CFStringRef CFURLTemporaryValuesKey = CFSTR("_NSURLTemporaryResourceValues");
+
+static CFTypeRef CFURLCopyTemporaryValue(CFMutableDictionaryRef info, CFStringRef key)
+{
+    CFTypeRef value = NULL;
+
+    pthread_mutex_lock(&resInfoLock);
+    CFMutableDictionaryRef temporary = (CFMutableDictionaryRef)CFDictionaryGetValue(info, CFURLTemporaryValuesKey);
+    if (temporary != NULL)
+    {
+        value = CFDictionaryGetValue(temporary, key);
+        if (value != NULL)
+        {
+            CFRetain(value);
+        }
+    }
+    pthread_mutex_unlock(&resInfoLock);
+    return value;
+}
+
+// QUIRK: temporary resource values are kept only for file URLs; reading a key set on another
+// kind of URL reports success with no value. Not documented. Evidence: black-box observation
+// on Mac OS X 10.14.4 and macOS 26.7.3 (tier 2), vd-upstream MC-NSURL-V430A.
+// Test: nsurl-temporary-resource-values (non-file URL case).
+static void CFURLSetTemporaryResourceValue(CFURLRef url, CFStringRef key, CFTypeRef value)
+{
+    // Observed on the same systems: a nil value leaves an earlier value in place.
+    if (value == NULL || !_CFURLIsFileURL(url))
+    {
+        return;
+    }
+
+    CFMutableDictionaryRef info = CFURLResourceInfo(url);
+
+    pthread_mutex_lock(&resInfoLock);
+    CFMutableDictionaryRef temporary = (CFMutableDictionaryRef)CFDictionaryGetValue(info, CFURLTemporaryValuesKey);
+    if (temporary == NULL)
+    {
+        temporary = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(info, CFURLTemporaryValuesKey, temporary);
+        CFRelease(temporary);
+    }
+    CFDictionarySetValue(temporary, key, value);
+    CFRelease(info);
+    pthread_mutex_unlock(&resInfoLock);
+}
+
+static void CFURLRemoveCachedResourceValue(CFURLRef url, CFStringRef key)
+{
+    CFMutableDictionaryRef info = CFURLResourceInfo(url);
+
+    pthread_mutex_lock(&resInfoLock);
+    CFDictionaryRemoveValue(info, key);
+    CFMutableDictionaryRef temporary = (CFMutableDictionaryRef)CFDictionaryGetValue(info, CFURLTemporaryValuesKey);
+    if (temporary != NULL)
+    {
+        CFDictionaryRemoveValue(temporary, key);
+    }
+    CFRelease(info);
+    pthread_mutex_unlock(&resInfoLock);
+}
+
+static void CFURLRemoveAllCachedResourceValues(CFURLRef url)
+{
+    CFMutableDictionaryRef info = CFURLResourceInfo(url);
+
+    pthread_mutex_lock(&resInfoLock);
+    CFDictionaryRemoveAllValues(info);
+    CFRelease(info);
+    pthread_mutex_unlock(&resInfoLock);
+}
+
 Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *propertyValueTypeRefPtr, CFErrorRef *error)
 {
     if (propertyValueTypeRefPtr != NULL)
@@ -815,30 +1022,58 @@ Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *pro
 
     CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
     CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+    Boolean fromTemporary = false;
+    Boolean failed = false;
 
     if (value == NULL)
     {
-        value = CFURLCreatePropertyForKey(url, key, error);
+        CFErrorRef propertyError = NULL;
+        value = CFURLCreatePropertyForKey(url, key, &propertyError);
+        if (value == NULL && propertyError == NULL)
+        {
+            value = CFURLCopyTemporaryValue(resourceInfo, key);
+            fromTemporary = value != NULL;
+        }
+        if (value == NULL && propertyError != NULL)
+        {
+            failed = true;
+            if (error != NULL)
+            {
+                *error = propertyError;
+            }
+            else
+            {
+                CFRelease(propertyError);
+            }
+        }
     }
     else
     {
         value = CFRetain(value);
     }
-    
+
     if (propertyValueTypeRefPtr != NULL)
     {
         *(CFTypeRef *)propertyValueTypeRefPtr = value;
     }
-    
-    CFURLResourceInfoUpdateRelease(resourceInfo, key, value);
+
+    if (fromTemporary)
+    {
+        CFURLResourceInfoRelease(resourceInfo);
+    }
+    else
+    {
+        CFURLResourceInfoUpdateRelease(resourceInfo, key, value);
+    }
 
     if (value != NULL)
     {
         CFRelease(value);
-        return true;
     }
 
-    return false;
+    // A key that has no value and no error (not set, or not applicable to the item) is a
+    // successful read of nil, as the documentation of getResourceValue:forKey:error: describes.
+    return !failed;
 }
 
 CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys, CFErrorRef *error)
@@ -876,11 +1111,17 @@ CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys
     {
         CFStringRef key = CFArrayGetValueAtIndex(keys, idx);
         CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+        Boolean fromTemporary = false;
 
         if (value == NULL)
         {
             CFErrorRef propertyError = NULL;
             value = CFURLCreatePropertyForKey(url, key, &propertyError);
+            if (value == NULL && propertyError == NULL)
+            {
+                value = CFURLCopyTemporaryValue(resourceInfo, key);
+                fromTemporary = value != NULL;
+            }
             if (value == NULL && propertyError != NULL)
             {
                 // Like macOS, fail the whole request (e.g. a missing file) instead of leaving the key out.
@@ -901,7 +1142,10 @@ CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys
             value = CFRetain(value);
         }
 
-        CFURLResourceInfoUpdate(resourceInfo, key, value);
+        if (!fromTemporary)
+        {
+            CFURLResourceInfoUpdate(resourceInfo, key, value);
+        }
 
         if (value != NULL)
         {
@@ -986,7 +1230,14 @@ static CFTypeRef CFURLSetPropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef
     }
     else if (CFEqual(key, kCFURLHasHiddenExtensionKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
     {
-        acceptedValue = CFRetain(value);
+        if (CFURLSetExtensionIsHidden(url, CFBooleanGetValue(value)))
+        {
+            acceptedValue = CFRetain(value);
+        }
+        else
+        {
+            posixError(error);
+        }
     }
     else if (CFEqual(key, kCFURLCreationDateKey) && CFGetTypeID(value) == CFDateGetTypeID())
     {
@@ -1185,7 +1436,8 @@ CFDictionaryRef CFURLCreateResourcePropertiesForKeysFromBookmarkData(CFAllocator
     return NULL;
 }
 
-// Note: Darling stores security-scoped bookmark data as raw UTF-8 POSIX paths.
+// Bookmark data is the raw UTF-8 POSIX path. It is opaque to callers and is not
+// compatible with macOS bookmark data (it cannot be exchanged with a Mac).
 CFURLRef CFURLCreateByResolvingBookmarkData(CFAllocatorRef allocator, CFDataRef bookmark, CFURLBookmarkResolutionOptions options, CFURLRef relativeToURL, CFArrayRef resourcePropertiesToInclude, Boolean* isStale, CFErrorRef* error)
 {
     if (bookmark == NULL)
@@ -1204,7 +1456,8 @@ CFURLRef CFURLCreateByResolvingBookmarkData(CFAllocatorRef allocator, CFDataRef 
     return url;
 }
 
-// Note: Darling stores security-scoped bookmark data as raw UTF-8 POSIX paths.
+// Bookmark data is the raw UTF-8 POSIX path. It is opaque to callers and is not
+// compatible with macOS bookmark data (it cannot be exchanged with a Mac).
 CFDataRef CFURLCreateBookmarkData(CFAllocatorRef allocator, CFURLRef url, CFURLBookmarkCreationOptions options, CFArrayRef resourcePropertiesToInclude, CFURLRef relativeToURL, CFErrorRef *error)
 {
     if (url == NULL)
@@ -1232,6 +1485,8 @@ CFDataRef CFURLCreateBookmarkData(CFAllocatorRef allocator, CFURLRef url, CFURLB
 
 Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
 {
+    if (error != NULL)
+        *error = NULL;
     if (url == NULL)
         return false;
     CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
@@ -1242,10 +1497,16 @@ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
     CFRelease(path);
     if (!ok)
         return false;
-    return access(cpath, F_OK) == 0;
+    if (access(cpath, F_OK) == 0)
+        return true;
+    cocoaReadError(error, errno);
+    return false;
 }
 
 @implementation NSURL
+
+@dynamic dataRepresentation; // implemented in Foundation's NSURL category, built on CFURLCreateData
+
 
 + (NSData *)bookmarkDataWithContentsOfURL:(NSURL *)bookmarkFileURL error:(NSError **)error
 {
@@ -1267,9 +1528,68 @@ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
     return [[[self alloc] initByResolvingBookmarkData:bookmarkData options:options relativeToURL:relativeURL bookmarkDataIsStale:isStale error:error] autorelease];
 }
 
+// QUIRK: an item that is not an alias file resolves to the URL given, without an error (also a
+// directory, a missing item and a non-file URL), and a symbolic link resolves to its target.
+// The documentation only describes resolving real alias files. Evidence: black-box observation
+// on Mac OS X 10.14.4 and macOS 26.7.3 (tier 2), vd-upstream MC-NSURL-V430A. Alias files made
+// by writeBookmarkData:toURL:options:error: are not supported here, so the quirk is the whole
+// behaviour. Test: nsurl-alias-file-resolution.
++ (id)URLByResolvingAliasFileAtURL:(NSURL *)url options:(NSURLBookmarkResolutionOptions)options error:(NSError **)error
+{
+    if (error != NULL)
+    {
+        *error = nil;
+    }
+    if (url == nil)
+    {
+        return nil;
+    }
+
+    UInt8 path[PATH_MAX] = { 0 };
+    char target[PATH_MAX];
+    struct stat info;
+    if (![url isFileURL] || !CFURLGetFileSystemRepresentation((CFURLRef)url, true, path, PATH_MAX) || lstat((const char *)path, &info) != 0 || !S_ISLNK(info.st_mode))
+    {
+        return url;
+    }
+
+    ssize_t length = readlink((const char *)path, target, sizeof(target) - 1);
+    if (length <= 0)
+    {
+        return url;
+    }
+    target[length] = 0;
+
+    // A relative target is relative to the directory that holds the link.
+    char joined[PATH_MAX];
+    if (target[0] == '/')
+    {
+        if (strlcpy(joined, target, sizeof(joined)) >= sizeof(joined))
+        {
+            return url;
+        }
+    }
+    else
+    {
+        char *slash = strrchr((const char *)path, '/');
+        size_t directoryLength = slash != NULL ? (size_t)(slash - (char *)path) + 1 : 0;
+        if (directoryLength + strlen(target) >= sizeof(joined))
+        {
+            return url;
+        }
+        memcpy(joined, path, directoryLength);
+        strlcpy(joined + directoryLength, target, sizeof(joined) - directoryLength);
+    }
+
+    struct stat targetInfo;
+    Boolean isDirectory = stat(joined, &targetInfo) == 0 && S_ISDIR(targetInfo.st_mode);
+    CFURLRef resolved = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)joined, strlen(joined), isDirectory);
+    return [(NSURL *)resolved autorelease];
+}
+
 + (BOOL)supportsSecureCoding
 {
-    return NO;
+    return YES;
 }
 
 - (id)bookmarkDataWithAliasRecord:(id)aliasRecord
@@ -1364,6 +1684,37 @@ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
 - (BOOL)setResourceValues:(NSDictionary *)keyedValues error:(NSError **)error
 {
     return CFURLSetResourcePropertiesForKeys([self _cfurl], (CFDictionaryRef)keyedValues, (CFErrorRef *)error);
+}
+
+- (void)removeCachedResourceValueForKey:(NSURLResourceKey)key
+{
+    CFURLRemoveCachedResourceValue([self _cfurl], (CFStringRef)key);
+}
+
+- (void)removeAllCachedResourceValues
+{
+    CFURLRemoveAllCachedResourceValues([self _cfurl]);
+}
+
+- (void)setTemporaryResourceValue:(id)value forKey:(NSURLResourceKey)key
+{
+    CFURLSetTemporaryResourceValue([self _cfurl], (CFStringRef)key, (CFTypeRef)value);
+}
+
+// A promised item is one whose content a file provider may still have to deliver; here every
+// item is present or absent, so reachability and the resource values are those of the item.
+- (BOOL)checkPromisedItemIsReachableAndReturnError:(NSError **)error
+{
+    return CFURLResourceIsReachable([self _cfurl], (CFErrorRef *)error);
+}
+
+- (NSDictionary *)promisedItemResourceValuesForKeys:(NSArray *)keys error:(NSError **)error
+{
+    if (![self checkPromisedItemIsReachableAndReturnError:error])
+    {
+        return nil;
+    }
+    return [self resourceValuesForKeys:keys error:error];
 }
 
 @end
