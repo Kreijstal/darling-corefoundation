@@ -546,6 +546,7 @@ struct __CFRunLoopMode {
     CFMutableArrayRef _timers;
     CFMutableDictionaryRef _portToV1SourceMap;
     __CFPortSet _portSet;
+    __CFPort _dispatchPortInSet; /* Darling: the main queue's port, while _portSet holds it */
     CFIndex _observerMask;
 #if USE_DISPATCH_SOURCE_FOR_TIMERS
     dispatch_source_t _timerSource;
@@ -800,6 +801,7 @@ static CFRunLoopModeRef __CFRunLoopFindMode(CFRunLoopRef rl, CFStringRef modeNam
     rlm->_timers = NULL;
     rlm->_observerMask = 0;
     rlm->_portSet = __CFPortSetAllocate();
+    rlm->_dispatchPortInSet = MACH_PORT_NULL;
     rlm->_timerSoftDeadline = UINT64_MAX;
     rlm->_timerHardDeadline = UINT64_MAX;
     
@@ -2446,12 +2448,6 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
         timeout_context->termTSR = UINT64_MAX;
     }
 
-    // Darling: poll the main queue's port before the first wait of every run,
-    // not only before the second pass. A caller that runs the mode with a zero
-    // timeout over and over (every run is one pass) otherwise never reaches
-    // the poll, and the main queue depends on the port set's receive order
-    // alone while timers or sources are always ready.
-    Boolean didDispatchPortLastTime = false;
     int32_t retVal = 0;
     do {
 #if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED || DEPLOYMENT_TARGET_EMBEDDED_MINI
@@ -2482,21 +2478,6 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
 
         Boolean poll = sourceHandledThisLoop || (0ULL == timeout_context->termTSR);
 
-        if (MACH_PORT_NULL != dispatchPort && !didDispatchPortLastTime) {
-#if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED || DEPLOYMENT_TARGET_EMBEDDED_MINI
-            msg = (mach_msg_header_t *)msg_buffer;
-            if (__CFRunLoopServiceMachPort(dispatchPort, &msg, sizeof(msg_buffer), &livePort, 0, &voucherState, NULL)) {
-                goto handle_msg;
-            }
-#elif DEPLOYMENT_TARGET_WINDOWS
-            if (__CFRunLoopWaitForMultipleObjects(NULL, &dispatchPort, 0, 0, &livePort, NULL)) {
-                goto handle_msg;
-            }
-#endif
-        }
-
-        didDispatchPortLastTime = false;
-
 	if (!poll && (rlm->_observerMask & kCFRunLoopBeforeWaiting)) __CFRunLoopDoObservers(rl, rlm, kCFRunLoopBeforeWaiting);
 	__CFRunLoopSetSleeping(rl);
 	// do not do any user callouts after this point (after notifying of sleeping)
@@ -2504,8 +2485,16 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
         // Must push the local-to-this-activation ports in on every loop
         // iteration, as this mode could be run re-entrantly and we don't
         // want these ports to get serviced.
+        //
+        // Darling: each insert and remove is a darlingserver round trip, so
+        // the port stays in the set while every run of the mode wants it,
+        // and a run that must not service it takes it out.
 
-        __CFPortSetInsert(dispatchPort, waitSet);
+        if (rlm->_dispatchPortInSet != dispatchPort) {
+            if (MACH_PORT_NULL != rlm->_dispatchPortInSet) __CFPortSetRemove(rlm->_dispatchPortInSet, waitSet);
+            if (MACH_PORT_NULL != dispatchPort) __CFPortSetInsert(dispatchPort, waitSet);
+            rlm->_dispatchPortInSet = dispatchPort;
+        }
 #if DARLING_NO_LIBDISPATCH
         if (MACH_PORT_NULL != timeoutPort) __CFPortSetInsert(timeoutPort, waitSet);
 #endif
@@ -2563,23 +2552,16 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
 
         rl->_sleepTime += (poll ? 0.0 : (CFAbsoluteTimeGetCurrent() - sleepStart));
 
-        // Must remove the local-to-this-activation ports in on every loop
-        // iteration, as this mode could be run re-entrantly and we don't
-        // want these ports to get serviced. Also, we don't want them left
-        // in there if this function returns.
-
-        __CFPortSetRemove(dispatchPort, waitSet);
 #if DARLING_NO_LIBDISPATCH
         if (MACH_PORT_NULL != timeoutPort) __CFPortSetRemove(timeoutPort, waitSet);
 #endif
-        
+
         __CFRunLoopSetIgnoreWakeUps(rl);
 
         // user callouts now OK again
 	__CFRunLoopUnsetSleeping(rl);
 	if (!poll && (rlm->_observerMask & kCFRunLoopAfterWaiting)) __CFRunLoopDoObservers(rl, rlm, kCFRunLoopAfterWaiting);
 
-        handle_msg:;
         __CFRunLoopSetIgnoreWakeUps(rl);
 
 #if DEPLOYMENT_TARGET_WINDOWS
@@ -2670,7 +2652,6 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
             __CFRunLoopLock(rl);
             __CFRunLoopModeLock(rlm);
             sourceHandledThisLoop = true;
-            didDispatchPortLastTime = true;
         }
 #endif /* !DARLING_NO_LIBDISPATCH */
         else {
@@ -2698,6 +2679,23 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
             _CFSetTSD(__CFTSDKeyMachMessageHasVoucher, previousVoucher, os_release);
             
         } 
+
+#if !DARLING_NO_LIBDISPATCH
+        /* Darling: Apple's polls the main queue's port before each wait, so
+           that a port always ready cannot starve it; that poll is a
+           darlingserver round trip on every pass. libdispatch knows without
+           one whether the queue has work (an empty drain returns at once),
+           so the queue is drained after every wake-up instead. */
+        if (MACH_PORT_NULL != dispatchPort && livePort != dispatchPort) {
+            __CFRunLoopModeUnlock(rlm);
+            __CFRunLoopUnlock(rl);
+            _CFSetTSD(__CFTSDKeyIsInGCDMainQ, (void *)6, NULL);
+            __CFRUNLOOP_IS_SERVICING_THE_MAIN_DISPATCH_QUEUE__(NULL);
+            _CFSetTSD(__CFTSDKeyIsInGCDMainQ, (void *)0, NULL);
+            __CFRunLoopLock(rl);
+            __CFRunLoopModeLock(rlm);
+        }
+#endif
 #if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED || DEPLOYMENT_TARGET_EMBEDDED_MINI
         if (msg && msg != (mach_msg_header_t *)msg_buffer) free(msg);
 #endif
